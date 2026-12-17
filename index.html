@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#20124d" />
     <title>Chime Cut — make your own ringtone</title>
+    <link rel="icon" href="data:," />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -42,15 +43,15 @@
           <p id="waveform-hint" class="waveform-hint">Tap or click the waveform to move the clip start.</p>
 
           <div class="clip-stats" aria-live="polite">
-            <label>Starts at <input id="start-time" class="time-input" type="text" value="0:00" aria-label="Clip start time" /></label>
-            <label>Clip length <input id="length-time" class="time-input" type="text" value="0:00" aria-label="Clip length" /></label>
+            <label>Starts at <input id="start-time" class="time-input" type="text" value="0:00" aria-label="Clip start time" autocomplete="off" spellcheck="false" /></label>
+            <label>Clip length <input id="length-time" class="time-input" type="text" value="0:00" aria-label="Clip length" autocomplete="off" spellcheck="false" /></label>
           </div>
 
           <div class="slider-stack">
             <label for="clip-start">Start</label>
             <input id="clip-start" type="range" min="0" max="0" step="0.1" value="0" />
             <label for="clip-length">Clip length <span>(use as much or as little as you like)</span></label>
-            <input id="clip-length" type="range" min="1" max="1" step="1" value="1" />
+            <input id="clip-length" type="range" min="1" max="1" step="0.1" value="1" />
           </div>
 
           <div class="options">
@@ -78,8 +79,9 @@
             <button id="preview" class="secondary-button" type="button">▶ Preview clip</button>
             <button id="download" class="primary-button" type="button">Save ringtone sound</button>
           </div>
-          <p id="status" class="status" role="status"></p>
         </div>
+        <!-- Outside #workspace so load/error messages are visible while the workspace is hidden. -->
+        <p id="status" class="status" role="status"></p>
       </section>
 
       <section class="how-card">
