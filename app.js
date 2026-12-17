@@ -32,6 +32,7 @@ let maxRms = 0;
 let maxPeak = 0;
 let playheadTime = null;
 let animationFrame;
+let exporting = false;
 
 function time(seconds) {
   const whole = Math.max(0, Math.floor(Number(seconds) || 0));
@@ -42,9 +43,13 @@ function time(seconds) {
 }
 
 function parseTime(value) {
-  const parts = String(value).trim().split(':').map(Number);
-  if (!parts.length || parts.some((part) => !Number.isFinite(part) || part < 0)) return NaN;
-  return parts.reduce((total, part) => total * 60 + part, 0);
+  const parts = String(value).trim().split(':');
+  // Reject empty fields ("", "1:") and more than three groups ("1:2:3:4") instead of
+  // silently reading "" as 0 or folding extra groups into a huge number of seconds.
+  if (parts.length > 3 || parts.some((part) => part.trim() === '')) return NaN;
+  const numbers = parts.map(Number);
+  if (numbers.some((part) => !Number.isFinite(part) || part < 0)) return NaN;
+  return numbers.reduce((total, part) => total * 60 + part, 0);
 }
 
 function selectedLength() { return Number(lengthSlider.value); }
@@ -91,13 +96,16 @@ function seekVideo(seconds) {
 function refreshControls() {
   const duration = totalDuration();
   if (!duration) return;
-  const maxLength = Math.max(1, duration);
+  // Use the slider's own minimum (1s, or the file duration when the file is shorter than 1s)
+  // so very short files are not forced to a clip length longer than the file itself.
+  const minLength = Number(lengthSlider.min) || 1;
+  const maxLength = Math.max(minLength, duration);
   lengthSlider.max = maxLength;
   const maxStart = Math.max(0, duration - selectedLength());
   startSlider.max = maxStart;
   if (selectedStart() > maxStart) startSlider.value = maxStart;
   const actualLength = Math.min(selectedLength(), duration - selectedStart());
-  lengthSlider.value = Math.max(1, actualLength);
+  lengthSlider.value = Math.max(minLength, actualLength);
   startTime.value = time(selectedStart());
   lengthTime.value = time(actualLength);
   canvas.setAttribute('aria-valuemax', String(Math.floor(Math.max(0, duration - actualLength))));
@@ -183,6 +191,9 @@ function disposeMedia() {
     video.remove();
     video = null;
   }
+  // Release the Web Audio nodes that belonged to the previous video as well.
+  if (videoSource) { try { videoSource.disconnect(); } catch {} videoSource = null; }
+  if (videoGain) { try { videoGain.disconnect(); } catch {} videoGain = null; }
   if (objectUrl) URL.revokeObjectURL(objectUrl);
   objectUrl = null;
   buffer = null;
@@ -194,8 +205,17 @@ function disposeMedia() {
   previewButton.textContent = '▶ Preview clip';
 }
 
+// Returns the editor to the initial "pick a file" state, releasing all media resources.
+function resetEditor() {
+  disposeMedia();
+  input.value = '';
+  workspace.hidden = true;
+  dropZone.hidden = false;
+  startOver.hidden = true;
+}
+
 function displayLoaded(file, duration) {
-  selectedName = file.name.replace(/\.[^/.]+$/, '').replace(/[^a-z0-9-_]+/gi, '-').toLowerCase() || 'my-chime';
+  selectedName = file.name.replace(/\.[^/.]+$/, '').replace(/[^a-z0-9-_]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'my-chime';
   fileName.textContent = file.name;
   durationLabel.textContent = `${time(duration)} total`;
   startSlider.value = 0;
@@ -233,7 +253,7 @@ async function loadVideo(file) {
 }
 
 async function loadFile(file) {
-  if (!file) return;
+  if (!file || exporting) return;
   disposeMedia();
   try {
     status.textContent = 'Getting your sound ready…';
@@ -252,7 +272,9 @@ async function loadFile(file) {
     }
   } catch (error) {
     console.error(error);
-    disposeMedia();
+    // Go back to the picker so the editor never keeps showing stale controls for a file
+    // that failed to load. The status line sits outside #workspace, so it stays visible.
+    resetEditor();
     status.textContent = 'That file could not be read. Please try another audio or video file.';
   }
 }
@@ -288,7 +310,7 @@ function animateVideoPlayhead() {
 }
 
 async function playPreview() {
-  if (!totalDuration()) return;
+  if (!totalDuration() || exporting) return;
   if (currentSource || (video && !video.paused)) {
     if (currentSource?.stop) { try { currentSource.stop(); } catch {} }
     finishVideoPlayback();
@@ -299,6 +321,7 @@ async function playPreview() {
   const length = selectedLength();
   if (video) {
     await seekVideo(selectedStart());
+    if (!video) return; // the file was replaced while the seek was pending
     scheduleFade(length);
     try {
       await video.play();
@@ -333,21 +356,36 @@ async function playPreview() {
   };
   animationFrame = window.requestAnimationFrame(animateAudioPlayhead);
   previewButton.textContent = '■ Stop preview';
-  source.onended = () => { currentSource = null; playheadTime = null; window.cancelAnimationFrame(animationFrame); drawWaveform(); previewButton.textContent = '▶ Preview clip'; };
+  source.onended = () => {
+    // Ignore the `ended` event of a source that was stopped after a newer preview started.
+    if (currentSource !== source) return;
+    currentSource = null; playheadTime = null; window.cancelAnimationFrame(animationFrame); drawWaveform(); previewButton.textContent = '▶ Preview clip';
+  };
+}
+
+// Writes the 44-byte RIFF/WAVE header for 16-bit linear PCM into `view`.
+// Shared by the audio and video exporters so both always produce identical headers.
+function writeWavHeader(view, channels, sampleRate, frames) {
+  const bytesPerFrame = channels * 2;
+  const writeString = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  writeString(0, 'RIFF'); view.setUint32(4, 36 + frames * bytesPerFrame, true); writeString(8, 'WAVE');
+  writeString(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * bytesPerFrame, true); view.setUint16(32, bytesPerFrame, true); view.setUint16(34, 16, true);
+  writeString(36, 'data'); view.setUint32(40, frames * bytesPerFrame, true);
 }
 
 function toWav(bufferToWrite, start, seconds, fadeInSeconds, fadeOutSeconds) {
   const sampleRate = bufferToWrite.sampleRate;
   const channels = Math.min(2, bufferToWrite.numberOfChannels);
-  const frames = Math.floor(seconds * sampleRate);
   const startFrame = Math.floor(start * sampleRate);
+  // Never read past the end of the buffer: floating-point rounding in `start + seconds`
+  // could otherwise repeat the last sample (or pad with silence) for a few trailing frames.
+  const frames = Math.max(0, Math.min(Math.floor(seconds * sampleRate), bufferToWrite.length - startFrame));
   const bytesPerFrame = channels * 2;
   const view = new DataView(new ArrayBuffer(44 + frames * bytesPerFrame));
-  const writeString = (offset, text) => [...text].forEach((char, i) => view.setUint8(offset + i, char.charCodeAt(0)));
-  writeString(0, 'RIFF'); view.setUint32(4, 36 + frames * bytesPerFrame, true); writeString(8, 'WAVE');
-  writeString(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * bytesPerFrame, true); view.setUint16(32, bytesPerFrame, true); view.setUint16(34, 16, true);
-  writeString(36, 'data'); view.setUint32(40, frames * bytesPerFrame, true);
+  writeWavHeader(view, channels, sampleRate, frames);
+  const channelData = [];
+  for (let channel = 0; channel < channels; channel++) channelData.push(bufferToWrite.getChannelData(channel));
   const fadeInFrames = Math.floor(Math.min(fadeInSeconds, seconds / 2) * sampleRate);
   const fadeOutFrames = Math.floor(Math.min(fadeOutSeconds, seconds / 2) * sampleRate);
   let offset = 44;
@@ -356,7 +394,7 @@ function toWav(bufferToWrite, start, seconds, fadeInSeconds, fadeOutSeconds) {
     if (fadeInFrames && frame < fadeInFrames) volume = frame / fadeInFrames;
     if (fadeOutFrames && frame > frames - fadeOutFrames) volume = Math.min(volume, (frames - frame) / fadeOutFrames);
     for (let channel = 0; channel < channels; channel++) {
-      const source = bufferToWrite.getChannelData(channel)[Math.min(startFrame + frame, bufferToWrite.length - 1)] || 0;
+      const source = channelData[channel][startFrame + frame] || 0;
       view.setInt16(offset, Math.max(-1, Math.min(1, source * volume)) * 0x7fff, true);
       offset += 2;
     }
@@ -369,44 +407,64 @@ function saveBlob(blob, extension) {
   const link = document.createElement('a');
   link.href = url;
   link.download = `${selectedName}-chime.${extension}`;
+  // Firefox and older Safari only honour `download` on anchors that are in the document.
+  link.hidden = true;
+  document.body.append(link);
   link.click();
+  link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 async function exportVideoClip() {
-  if (!window.MediaRecorder || !audioContext.createScriptProcessor) {
+  if (exporting) return;
+  // createScriptProcessor is the only hard requirement: the WAV is assembled by hand below,
+  // so MediaRecorder is not needed (requiring it wrongly blocked browsers without it).
+  if (!audioContext || !audioContext.createScriptProcessor) {
     status.textContent = 'Video audio export is not supported in this browser. Try saving the video audio as an audio file first.';
     return;
   }
+  // Stop any running preview first: its stop timer and playhead loop would otherwise fire
+  // in the middle of the capture and pause the video / reset the fade gain.
+  window.clearTimeout(previewTimer);
+  finishVideoPlayback();
+  exporting = true;
+  previewButton.disabled = true;
+  downloadButton.disabled = true;
+  startOver.disabled = true;
   const seconds = selectedLength();
   const sampleRate = 22050;
   const channels = 1;
-  const chunks = [[]];
+  const chunks = [];
   const sourceStep = audioContext.sampleRate / sampleRate;
   let sourceOffset = 0;
   let recording = false;
-  const processor = audioContext.createScriptProcessor(4096, channels, channels);
-  const silent = audioContext.createGain();
-  silent.gain.value = 0;
-  videoGain.connect(processor);
-  processor.connect(silent).connect(audioContext.destination);
-  processor.onaudioprocess = (event) => {
-    if (!recording) return;
-    const left = event.inputBuffer.getChannelData(0);
-    const right = event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : left;
-    const samples = [];
-    for (let position = sourceOffset; position < left.length; position += sourceStep) {
-      const index = Math.floor(position);
-      samples.push((left[index] + right[index]) / 2);
-    }
-    sourceOffset = sourceOffset + Math.ceil((left.length - sourceOffset) / sourceStep) * sourceStep - left.length;
-    chunks[0].push(Float32Array.from(samples));
-  };
-  await seekVideo(selectedStart());
-  scheduleFade(seconds);
+  let processor;
+  let silent;
   status.textContent = `Capturing video audio… keep this page open for ${time(seconds)}.`;
-  downloadButton.disabled = true;
   try {
+    // Safari may keep the AudioContext suspended until resume() is called from a user
+    // gesture; without this the script processor would capture pure silence.
+    if (audioContext.state === 'suspended') await audioContext.resume();
+    processor = audioContext.createScriptProcessor(4096, channels, channels);
+    silent = audioContext.createGain();
+    silent.gain.value = 0;
+    videoGain.connect(processor);
+    processor.connect(silent).connect(audioContext.destination);
+    processor.onaudioprocess = (event) => {
+      if (!recording) return;
+      const left = event.inputBuffer.getChannelData(0);
+      const right = event.inputBuffer.numberOfChannels > 1 ? event.inputBuffer.getChannelData(1) : left;
+      const samples = [];
+      for (let position = sourceOffset; position < left.length; position += sourceStep) {
+        const index = Math.floor(position);
+        samples.push((left[index] + right[index]) / 2);
+      }
+      sourceOffset = sourceOffset + Math.ceil((left.length - sourceOffset) / sourceStep) * sourceStep - left.length;
+      chunks.push(Float32Array.from(samples));
+    };
+    await seekVideo(selectedStart());
+    if (!video) throw new Error('Video is no longer loaded');
+    scheduleFade(seconds);
     recording = true;
     await video.play();
     await new Promise((resolve, reject) => {
@@ -415,26 +473,18 @@ async function exportVideoClip() {
     });
     recording = false;
     video.pause();
-    processor.disconnect();
-    silent.disconnect();
-    videoGain.disconnect(processor);
-    processor.onaudioprocess = null;
-    const frames = chunks[0].reduce((sum, chunk) => sum + chunk.length, 0);
+    const frames = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     const wav = new DataView(new ArrayBuffer(44 + frames * channels * 2));
-    const writeString = (offset, text) => [...text].forEach((char, i) => wav.setUint8(offset + i, char.charCodeAt(0)));
-    writeString(0, 'RIFF'); wav.setUint32(4, 36 + frames * channels * 2, true); writeString(8, 'WAVE');
-    writeString(12, 'fmt '); wav.setUint32(16, 16, true); wav.setUint16(20, 1, true); wav.setUint16(22, channels, true);
-    wav.setUint32(24, sampleRate, true); wav.setUint32(28, sampleRate * channels * 2, true); wav.setUint16(32, channels * 2, true); wav.setUint16(34, 16, true);
-    writeString(36, 'data'); wav.setUint32(40, frames * channels * 2, true);
+    writeWavHeader(wav, channels, sampleRate, frames);
     let offset = 44;
     let chunkIndex = 0;
     let chunkStart = 0;
     for (let frame = 0; frame < frames; frame++) {
-      while (chunkIndex < chunks[0].length - 1 && frame >= chunkStart + chunks[0][chunkIndex].length) {
-        chunkStart += chunks[0][chunkIndex].length;
+      while (chunkIndex < chunks.length - 1 && frame >= chunkStart + chunks[chunkIndex].length) {
+        chunkStart += chunks[chunkIndex].length;
         chunkIndex++;
       }
-      const sample = chunks[0][chunkIndex]?.[frame - chunkStart] || 0;
+      const sample = chunks[chunkIndex]?.[frame - chunkStart] || 0;
       wav.setInt16(offset, Math.max(-1, Math.min(1, sample)) * 0x7fff, true);
       offset += 2;
     }
@@ -445,11 +495,18 @@ async function exportVideoClip() {
     console.error(error);
     status.textContent = 'The video could not be played or captured. Try another video format.';
   } finally {
-    processor.disconnect();
-    silent.disconnect();
-    try { videoGain.disconnect(processor); } catch {}
-    videoGain.connect(audioContext.destination);
+    // Always release the nodes and re-enable the controls, even if cleanup itself fails.
+    recording = false;
+    if (processor) {
+      processor.onaudioprocess = null;
+      try { processor.disconnect(); } catch {}
+    }
+    if (silent) { try { silent.disconnect(); } catch {} }
+    if (processor) { try { videoGain.disconnect(processor); } catch {} }
+    exporting = false;
+    previewButton.disabled = false;
     downloadButton.disabled = false;
+    startOver.disabled = false;
     finishVideoPlayback();
   }
 }
@@ -492,11 +549,16 @@ canvas.addEventListener('click', (event) => {
   refreshControls();
 });
 canvas.addEventListener('keydown', (event) => {
-  if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  const max = Number(startSlider.max);
+  // Arrow keys move 1s (10s with Shift), Page Up/Down move 10s, Home/End jump to either end.
+  const jump = { ArrowLeft: -1, ArrowRight: 1, PageDown: -10, PageUp: 10 }[event.key];
+  let next;
+  if (event.key === 'Home') next = 0;
+  else if (event.key === 'End') next = max;
+  else if (jump) next = selectedStart() + (Math.abs(jump) === 1 && event.shiftKey ? jump * 10 : jump);
+  else return;
   event.preventDefault();
-  const amount = event.shiftKey ? 10 : 1;
-  const direction = event.key === 'ArrowRight' ? 1 : -1;
-  startSlider.value = Math.max(0, Math.min(Number(startSlider.max), selectedStart() + direction * amount));
+  startSlider.value = Math.max(0, Math.min(max, next));
   refreshControls();
 });
 startTime.addEventListener('change', () => applyTimeField(startTime, 'start'));
@@ -504,12 +566,17 @@ lengthTime.addEventListener('change', () => applyTimeField(lengthTime, 'length')
 previewButton.addEventListener('click', playPreview);
 downloadButton.addEventListener('click', downloadClip);
 startOver.addEventListener('click', () => {
-  disposeMedia();
-  input.value = '';
-  workspace.hidden = true;
-  dropZone.hidden = false;
-  startOver.hidden = true;
+  if (exporting) return; // never tear down media while a video capture is running
+  resetEditor();
   status.textContent = '';
 });
-window.addEventListener('resize', drawWaveform);
+let resizeFrame;
+window.addEventListener('resize', () => {
+  // Coalesce bursts of resize events into one redraw per frame and skip hidden canvases.
+  if (resizeFrame) return;
+  resizeFrame = window.requestAnimationFrame(() => {
+    resizeFrame = null;
+    if (!workspace.hidden) drawWaveform();
+  });
+});
 
